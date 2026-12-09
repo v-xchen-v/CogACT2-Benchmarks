@@ -18,10 +18,12 @@ def main(argv=None):
                                                  getattr(protocol, "SERVER_OPTIONS", None))
     checkpoint = inference.verify_checkpoint(args.checkpoint, use_ema=protocol.EXPECTED_MODEL_CONFIG["ema"])
     settings.validate_checkpoint(checkpoint)
+    expected = {key: value for key, value in protocol.EXPECTED_MODEL_CONFIG.items()
+                if key in ("history_state", "image_types", "requires_observation_frame_id", "resize_short_edge")}
+    expected["history_offsets"] = [settings.HISTORY_OFFSET]
     inference.serve(
         checkpoint, settings.BACKBONE_PIN, options, image_types=settings.IMAGE_TYPES, host=args.host, port=args.port,
-        metadata={**batching, "history_offset": settings.HISTORY_OFFSET,
-                  "history_state": protocol.EXPECTED_MODEL_CONFIG["history_state"]},
+        metadata=batching, expected_observation=expected,
         source_dir=Path(protocol.__file__).resolve().parent,
     )
 

@@ -23,6 +23,7 @@ from benchmarks import serve as benchmark_server
 from cogact.inference import serve as inference
 from cogact.inference.client import ModelClient
 from cogact.inference.provenance import sha256, source_manifest
+from cogact.utils.image_history import history_state_count, history_state_sequence, observation_history
 
 SERVICE_CLASS = "cogact.inference.service.CogACTService"
 
@@ -54,6 +55,49 @@ def robotwin_config(experiment="synthetic-robotwin"):
                                        "image_size": [352, 256], "instruction_prefix": ""},
         }},
     }
+
+
+class ObservationHistoryTest(unittest.TestCase):
+    def test_frame_selectors_and_state_count(self):
+        for dataset, encoders, required in [
+            ("LiberoEpisodicDataset", {"history_state": {}}, True),
+            ("RobotwinEpisodicDataset", {"fov": {}}, False),
+        ]:
+            train = {"datasets_params": {"common": {"image_history": {"enable": True, "offsets": [-30]}}}}
+            history = observation_history(train, dataset, encoders)
+            self.assertEqual(history, {"history_offsets": [-30], "history_offset": -30, "history_state": required})
+            self.assertEqual(history_state_count(history), 1)
+        states = [{"frame": 1}, {"frame": 0}]
+        self.assertEqual(history_state_sequence(states, 2), states)
+        self.assertEqual(history_state_sequence(states[0], 1), states[:1])
+        for bad in (None, states[:1], states[0], [1, 2]):
+            with self.assertRaisesRegex(ValueError, "history_state"):
+                history_state_sequence(bad, 2)
+
+    def test_unified_time_with_and_without_a_known_frame_rate(self):
+        params = {"enable_history_image": True, "image_history": {"seconds": 1}, "target_fps": None}
+        train = {"data_mix": "unified_v2__RoboDojo", "datasets_params": {"common": params}}
+
+        def metadata():
+            return observation_history(train, "UnifiedV2EpisodicDataset", {"fov": {}})
+
+        self.assertEqual(metadata(), {"history_state": False, "history_offsets": [-25],
+                                      "history_offset": -25, "history_seconds": 1})
+        train["data_mix"] = "mixed"
+        self.assertIsNone(metadata()["history_offsets"])
+        self.assertNotIn("history_offset", metadata())
+        params["target_fps"] = 20
+        self.assertEqual(metadata()["history_offsets"], [-20])
+        params["history_image_types"] = []
+        self.assertEqual(metadata(), {"history_state": False, "history_offsets": []})
+
+    def test_decoder_checks_history_count(self):
+        payload = dict(seed=5, images=[], image_types=[], instruction="place", state={})
+        for bad in (None, {}, [{}], [{}, {}, {}]):
+            with self.assertRaisesRegex(ValueError, "history_state"):
+                inference.decode_request(dict(payload, history_state=bad), [], history_state_count=2)
+        decoded = inference.decode_request(dict(payload, history_state=[{}, {}]), [], history_state_count=2)
+        self.assertEqual(decoded["history_state"], [[{}, {}]])
 
 
 class NormalizationTest(unittest.TestCase):
@@ -405,6 +449,8 @@ class CheckpointTest(unittest.TestCase):
                 cli.extend(["--fp32", "--trim-condition-padding"])
                 effective.update(fp32=True, trim_condition_padding=True)
             first_frame = {"enable": True, "mode": "prepend", "t": "relative"} if benchmark == "robodojo" else {}
+            history = {"history_offsets": [settings.HISTORY_OFFSET], "history_offset": settings.HISTORY_OFFSET,
+                       "history_state": protocol.EXPECTED_MODEL_CONFIG["history_state"]}
             checkpoint, app = Mock(config={"model": {"first_frame": first_frame}}), Mock()
             app.extensions = {"model_batch_queue": None}
             with self.subTest(benchmark=benchmark), \
@@ -412,7 +458,7 @@ class CheckpointTest(unittest.TestCase):
                  patch.object(inference, "verify_checkpoint", return_value=checkpoint) as verify, \
                  patch.object(settings, "validate_checkpoint") as validate, \
                  patch.object(inference, "load_model") as load, \
-                 patch.object(inference, "model_metadata", return_value={}) as model_metadata, \
+                 patch.object(inference, "model_metadata", return_value=history) as model_metadata, \
                  patch.object(inference, "runtime_metadata", return_value={"source": "fixture"}) as metadata, \
                  patch.object(inference, "create_app", return_value=app) as create, \
                  patch("builtins.print"):
@@ -434,11 +480,25 @@ class CheckpointTest(unittest.TestCase):
                     **(dict(first_frame=first_frame, requires_observation_frame_id=True, resize_short_edge=288)
                        if first_frame else {}),
                     "image_types": list(settings.IMAGE_TYPES),
-                    "history_offset": settings.HISTORY_OFFSET,
-                    "history_state": protocol.EXPECTED_MODEL_CONFIG["history_state"],
+                    **history,
                     **inference.batching_metadata(), "source": "fixture",
                 }, settings.IMAGE_TYPES)
                 app.run.assert_called_once_with(host="127.0.0.1", port=5678, threaded=True, use_reloader=False)
+
+    def test_benchmark_rejects_observation_conflicts_before_app_creation(self):
+        from benchmarks.libero import protocol
+
+        for actual in (dict(history_state=False, history_offsets=[-30]),
+                       dict(history_state=True, history_offsets=[-10, -30])):
+            with self.subTest(actual=actual), \
+                 patch.object(inference, "verify_checkpoint", return_value=Mock(config={})), \
+                 patch.object(protocol.model_settings, "validate_checkpoint"), \
+                 patch.object(inference, "load_model"), \
+                 patch.object(inference, "model_metadata", return_value=actual), \
+                 patch.object(inference, "create_app") as create:
+                with self.assertRaisesRegex(ValueError, "Observation contract mismatch for history_"):
+                    benchmark_server.main(["--protocol", protocol.__name__, "--checkpoint", str(self.root)])
+                create.assert_not_called()
 
     def test_batch_cli_overrides_protocol_and_shutdown_closes_queue(self):
         from benchmarks.libero import protocol
@@ -452,7 +512,7 @@ class CheckpointTest(unittest.TestCase):
                  patch.object(inference, "verify_checkpoint", return_value=Mock(config={})), \
                  patch.object(protocol.model_settings, "validate_checkpoint"), \
                  patch.object(inference, "load_model"), \
-                 patch.object(inference, "model_metadata", return_value={}), \
+                 patch.object(inference, "model_metadata", return_value={"history_state": True, "history_offsets": [-30]}), \
                  patch.object(inference, "runtime_metadata", return_value={}), \
                  patch.object(inference, "create_app", return_value=app) as create, \
                  patch("builtins.print"):
@@ -582,6 +642,20 @@ class HttpContractTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         states, = self.service.inputs["history_state"]
         self.assertEqual([state["ROBOT_RIGHT_TRANS"].tolist() for state in states], [[2, 0, 0], [1, 0, 0]])
+
+    def test_required_history_is_validated_before_queueing(self):
+        manifest = {**self.manifest, **inference.batching_metadata(2), "history_state": True,
+                    "history_offsets": [-30, -10]}
+        queue = Mock()
+        queue.submit.return_value.result.return_value = {"action": {}}
+        app = inference.create_app(self.service, manifest, self.payload["image_types"],
+                                   queue_factory=lambda *args: queue)
+        client = app.test_client()
+        self.assertEqual(client.post("/infer", json=self.payload).status_code, 400)
+        queue.submit.assert_not_called()
+        payload = dict(self.payload, history_state=[self.payload["state"], self.payload["state"]])
+        self.assertEqual(client.post("/infer", json=payload).status_code, 200)
+        queue.submit.assert_called_once()
 
     def test_three_views_dual_arm_actions_and_optional_camera_inputs(self):
         image_types = ["IMAGE_HEAD", "IMAGE_LEFT", "IMAGE_RIGHT"]
